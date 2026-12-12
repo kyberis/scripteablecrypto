@@ -6,17 +6,17 @@
 //  Crypto Portfolio Widget (BTC / ETH / SOL) — USD
 // =====================================================
 //
-// 1) Pon aquí tus cantidades:
-const HOLDINGS = {
-  BTC: 0.10,
-  ETH: 1.50,
-  SOL: 20,
+// Los saldos se leen on-chain desde estas direcciones (solo lectura,
+// direcciones públicas, sin API keys):
+const ADDRESSES = {
+  BTC: ["TU_DIRECCION_BTC"],
+  ETH: ["TU_DIRECCION_ETH"],
+  SOL: ["TU_WALLET_SOL"],
+  // Cuentas de stake de SOL (se suman al saldo de SOL)
+  SOL_STAKE: ["TU_CUENTA_STAKE_SOL"],
 };
 //
-// 2) (Opcional) Puedes sobrescribirlas desde el widget sin tocar el código:
-//    Mantén pulsado el widget → Editar widget → Parameter:
-//      btc=0.25;eth=2;sol=15
-//
+// Puedes añadir más direcciones a cada lista; se suman.
 // Funciona en tamaño pequeño, mediano y grande.
 // =====================================================
 
@@ -33,19 +33,112 @@ const MUTED = new Color("#8A8F98");
 const GREEN = new Color("#30D158");
 const RED = new Color("#FF453A");
 
-// ---------- Holdings (código + parámetro del widget) ----------
-function readHoldings() {
-  const h = { ...HOLDINGS };
-  const param = args.widgetParameter;
-  if (param) {
-    for (const part of param.split(/[;,]/)) {
-      const [k, v] = part.split("=").map((s) => s && s.trim());
-      if (!k || v === undefined) continue;
-      const num = parseFloat(v.replace(",", "."));
-      if (!isNaN(num)) h[k.toUpperCase()] = num;
+// ---------- Saldos on-chain ----------
+async function postJSON(url, body) {
+  const req = new Request(url);
+  req.method = "POST";
+  req.headers = { "Content-Type": "application/json" };
+  req.body = JSON.stringify(body);
+  req.timeoutInterval = 10;
+  return await req.loadJSON();
+}
+
+async function getJSON(url) {
+  const req = new Request(url);
+  req.timeoutInterval = 10;
+  return await req.loadJSON();
+}
+
+// Prueba cada endpoint hasta que uno funcione
+async function firstOk(endpoints, fn) {
+  let lastErr;
+  for (const ep of endpoints) {
+    try {
+      return await fn(ep);
+    } catch (e) {
+      lastErr = e;
+      console.log(ep + ": " + e);
     }
   }
-  return h;
+  throw lastErr;
+}
+
+const BTC_APIS = ["https://mempool.space/api", "https://blockstream.info/api"];
+const ETH_RPCS = [
+  "https://ethereum-rpc.publicnode.com",
+  "https://eth.llamarpc.com",
+  "https://cloudflare-eth.com",
+];
+const SOL_RPCS = [
+  "https://api.mainnet-beta.solana.com",
+  "https://solana-rpc.publicnode.com",
+];
+
+async function btcBalance(addr) {
+  return firstOk(BTC_APIS, async (api) => {
+    const d = await getJSON(api + "/address/" + addr);
+    if (!d.chain_stats) throw new Error("respuesta inválida");
+    const c = d.chain_stats, m = d.mempool_stats || {};
+    const sats =
+      c.funded_txo_sum - c.spent_txo_sum +
+      (m.funded_txo_sum || 0) - (m.spent_txo_sum || 0);
+    return sats / 1e8;
+  });
+}
+
+async function ethBalance(addr) {
+  return firstOk(ETH_RPCS, async (rpc) => {
+    const d = await postJSON(rpc, {
+      jsonrpc: "2.0", id: 1, method: "eth_getBalance", params: [addr, "latest"],
+    });
+    if (!d.result) throw new Error(JSON.stringify(d.error || d));
+    // wei → ETH sin perder precisión en la parte entera
+    const wei = BigInt(d.result);
+    return Number(wei / 10n ** 9n) / 1e9;
+  });
+}
+
+// Para wallets y cuentas de stake: lamports totales de la cuenta
+async function solBalance(addr) {
+  return firstOk(SOL_RPCS, async (rpc) => {
+    const d = await postJSON(rpc, {
+      jsonrpc: "2.0", id: 1, method: "getBalance", params: [addr],
+    });
+    if (!d.result || typeof d.result.value !== "number")
+      throw new Error(JSON.stringify(d.error || d));
+    return d.result.value / 1e9;
+  });
+}
+
+async function sumOf(addrs, fn) {
+  const vals = await Promise.all((addrs || []).map(fn));
+  return vals.reduce((a, b) => a + b, 0);
+}
+
+async function getHoldings(cache) {
+  const prev = (cache && cache.holdings) || {};
+  const jobs = {
+    BTC: () => sumOf(ADDRESSES.BTC, btcBalance),
+    ETH: () => sumOf(ADDRESSES.ETH, ethBalance),
+    SOL_LIQUID: () => sumOf(ADDRESSES.SOL, solBalance),
+    SOL_STAKE: () => sumOf(ADDRESSES.SOL_STAKE, solBalance),
+  };
+  const h = {};
+  let stale = false;
+  await Promise.all(
+    Object.entries(jobs).map(async ([k, fn]) => {
+      try {
+        h[k] = await fn();
+      } catch (e) {
+        console.log("Saldo " + k + ": " + e);
+        if (typeof prev[k] !== "number") throw new Error("No se pudo leer el saldo de " + k);
+        h[k] = prev[k];
+        stale = true;
+      }
+    })
+  );
+  h.SOL = h.SOL_LIQUID + h.SOL_STAKE;
+  return { holdings: h, stale };
 }
 
 // ---------- Precios ----------
@@ -88,27 +181,36 @@ async function fetchCoinGecko() {
 const fm = FileManager.local();
 const cachePath = fm.joinPath(fm.cacheDirectory(), "crypto-widget-cache.json");
 
-async function getPrices() {
-  let prices = null;
-  let stale = false;
+function readCache() {
+  try {
+    if (fm.fileExists(cachePath)) return JSON.parse(fm.readString(cachePath));
+  } catch (e) {}
+  return null;
+}
+
+async function getPrices(cache) {
   for (const fn of [fetchBinance, fetchCoinGecko]) {
     try {
-      prices = await fn();
-      if (ASSETS.every((a) => prices[a.sym] && !isNaN(prices[a.sym].price))) break;
-      prices = null;
+      const prices = await fn();
+      if (ASSETS.every((a) => prices[a.sym] && !isNaN(prices[a.sym].price)))
+        return { prices, ts: Date.now(), stale: false };
     } catch (e) {
       console.log("Error obteniendo precios: " + e);
     }
   }
-  if (prices) {
-    fm.writeString(cachePath, JSON.stringify({ prices, ts: Date.now() }));
-    return { prices, ts: Date.now(), stale };
-  }
-  if (fm.fileExists(cachePath)) {
-    const c = JSON.parse(fm.readString(cachePath));
-    return { prices: c.prices, ts: c.ts, stale: true };
-  }
+  if (cache && cache.prices) return { prices: cache.prices, ts: cache.ts, stale: true };
   throw new Error("Sin precios disponibles");
+}
+
+async function getData() {
+  const cache = readCache();
+  const [p, h] = await Promise.all([getPrices(cache), getHoldings(cache)]);
+  if (!p.stale) {
+    fm.writeString(cachePath, JSON.stringify({ prices: p.prices, ts: p.ts, holdings: h.holdings }));
+  } else if (!h.stale) {
+    fm.writeString(cachePath, JSON.stringify({ ...cache, holdings: h.holdings }));
+  }
+  return { prices: p.prices, ts: p.ts, stale: p.stale || h.stale, holdings: h.holdings };
 }
 
 // ---------- Formato ----------
@@ -195,7 +297,10 @@ function buildWidget(data, holdings) {
       const s = left.addText(family === "large" ? r.sym + "  " + r.name : r.sym);
       s.font = Font.semiboldSystemFont(13);
       s.textColor = TEXT;
-      const q = left.addText(qty(r.amount) + " " + r.sym);
+      let qLabel = qty(r.amount) + " " + r.sym;
+      if (r.sym === "SOL" && holdings.SOL_STAKE > 0 && family === "large")
+        qLabel += " · " + qty(holdings.SOL_STAKE) + " en stake";
+      const q = left.addText(qLabel);
       q.font = Font.systemFont(10);
       q.textColor = MUTED;
 
@@ -239,7 +344,7 @@ function buildWidget(data, holdings) {
   const df = new DateFormatter();
   df.useShortTimeStyle();
   const foot = w.addText(
-    (data.stale ? "⚠︎ sin conexión · " : "Actualizado ") + df.string(new Date(data.ts))
+    (data.stale ? "⚠︎ datos en caché · " : "Actualizado ") + df.string(new Date(data.ts))
   );
   foot.font = Font.systemFont(9);
   foot.textColor = MUTED;
@@ -259,8 +364,8 @@ function errorWidget(msg) {
 // ---------- Main ----------
 let widget;
 try {
-  const data = await getPrices();
-  widget = buildWidget(data, readHoldings());
+  const data = await getData();
+  widget = buildWidget(data, data.holdings);
 } catch (e) {
   widget = errorWidget(String(e.message || e));
 }

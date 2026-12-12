@@ -17,7 +17,7 @@ portfolio value plus a line for each asset.
 - **Price sources:** Binance's public market-data API, with CoinGecko as a
   fallback. Neither needs an API key.
 - **Offline cache:** if there is no connection, the widget keeps showing the
-  last prices it got, marked "⚠︎ sin conexión".
+  last prices it got, marked "⚠︎ datos en caché".
 - **Refresh:** asks iOS to refresh about every 15 minutes. iOS decides when it
   actually does.
 
@@ -28,31 +28,39 @@ portfolio value plus a line for each asset.
 2. Open Scriptable, tap **+**, and paste the contents of
    [`crypto-widget.js`](crypto-widget.js). Name the script, for example
    `Crypto`.
-3. Edit your holdings at the top of the script:
+3. Set your addresses at the top of the script. Balances are read on-chain,
+   so there are no amounts to type in:
 
    ```js
-   const HOLDINGS = {
-     BTC: 0.10,
-     ETH: 1.50,
-     SOL: 20,
+   const ADDRESSES = {
+     BTC: ["bc1q..."],
+     ETH: ["0x..."],
+     SOL: ["<wallet>"],
+     SOL_STAKE: ["<stake account>"],
    };
    ```
+
+   Tip: keep your real addresses in `crypto-widget.local.js` (a copy of the
+   script, ignored by git) and paste that one into Scriptable.
+
+   Each list can hold several addresses; their balances are added up. SOL
+   stake accounts count toward the SOL total.
 
 4. On your home screen, long-press, tap **+**, add a **Scriptable** widget and
    pick a size.
 5. Long-press the widget → **Edit Widget** → set **Script** to `Crypto`.
 
-## Setting holdings from the widget
+## Balances
 
-Instead of editing the code, you can put your amounts in the widget's
-**Parameter** field (long-press → Edit Widget):
+- **BTC:** confirmed plus unconfirmed balance from mempool.space, with
+  blockstream.info as a fallback.
+- **ETH:** native ETH only (`eth_getBalance` on public RPCs). ERC-20 tokens
+  such as USDC or stETH are not counted.
+- **SOL:** wallet balance plus the full balance of each stake account
+  (staked SOL, rewards and rent reserve). SPL tokens are not counted.
 
-```
-btc=0.25;eth=2;sol=15
-```
-
-Values from the parameter override those in `HOLDINGS`. Both `;` and `,` work
-as separators, and decimals can use `.` or `,`.
+If a balance can't be read, the widget uses the last one it got and marks the
+footer "⚠︎ datos en caché".
 
 ## Preview
 
@@ -68,6 +76,9 @@ Run the script inside the Scriptable app to preview the large widget.
 ## Data sources
 
 - Binance: `https://data-api.binance.vision/api/v3/ticker/24hr`
+- BTC balances: `https://mempool.space/api`, `https://blockstream.info/api`
+- ETH balances: publicnode, LlamaRPC, Cloudflare public RPCs
+- SOL balances: `https://api.mainnet-beta.solana.com`, publicnode
 - CoinGecko: `https://api.coingecko.com/api/v3/simple/price`
 
 Prices are for information only. They may be delayed and are not financial
